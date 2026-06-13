@@ -1,0 +1,437 @@
+# ============================================================================
+# Kiban Backend — every file below is labeled with its path.
+# Copy each block into the indicated file under  kiban/backend/
+# ============================================================================
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/.env.example     (project root — copy to .env)
+# ─────────────────────────────────────────────────────────────────────────
+"""
+# --- LLM routing ---
+OPENROUTER_API_KEY=sk-or-xxxxxxxxxxxxxxxxxxxxx
+# Local model endpoint (Ollama, LM Studio, vLLM, etc.)
+LOCAL_MODEL_BASE_URL=http://host.docker.internal:11434/v1
+LOCAL_MODEL_NAME=ollama/llama3.1
+
+# Which model to use for "heavy" requests routed to OpenRouter
+HEAVY_MODEL_NAME=openrouter/anthropic/claude-3.5-sonnet
+
+# --- ChromaDB ---
+CHROMA_HOST=chromadb
+CHROMA_PORT=8000
+"""
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/requirements.txt
+# ─────────────────────────────────────────────────────────────────────────
+"""
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+pydantic==2.9.2
+pydantic-settings==2.5.2
+litellm==1.48.0
+chromadb==0.5.5
+python-multipart==0.0.9
+httpx==0.27.2
+"""
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/Dockerfile
+# ─────────────────────────────────────────────────────────────────────────
+"""
+FROM python:3.11-slim
+WORKDIR /code
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+EXPOSE 8000
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+"""
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/app/__init__.py        (empty file)
+# ─────────────────────────────────────────────────────────────────────────
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/app/config.py
+# ─────────────────────────────────────────────────────────────────────────
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    openrouter_api_key: str = ""
+    local_model_base_url: str = "http://host.docker.internal:11434/v1"
+    local_model_name: str = "ollama/llama3.1"
+    heavy_model_name: str = "openrouter/anthropic/claude-3.5-sonnet"
+
+    chroma_host: str = "chromadb"
+    chroma_port: int = 8000
+
+
+settings = Settings()
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/app/core/__init__.py     (empty file)
+# ─────────────────────────────────────────────────────────────────────────
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/app/core/router.py
+#   The routing layer. One interface; picks local vs. OpenRouter per request.
+# ─────────────────────────────────────────────────────────────────────────
+import litellm
+from app.config import settings
+
+litellm.drop_params = True  # tolerate provider param differences
+
+
+class ModelRouter:
+    """Single entry point for all LLM calls. Swap providers without touching callers."""
+
+    def __init__(self) -> None:
+        self.local_model = settings.local_model_name
+        self.heavy_model = settings.heavy_model_name
+
+    def _resolve(self, heavy: bool) -> dict:
+        if heavy:
+            return {
+                "model": self.heavy_model,
+                "api_key": settings.openrouter_api_key,
+            }
+        return {
+            "model": self.local_model,
+            "api_base": settings.local_model_base_url,
+            "api_key": "not-needed",
+        }
+
+    async def complete(
+        self,
+        messages: list[dict],
+        heavy: bool = False,
+        tools: list[dict] | None = None,
+    ):
+        """Route a chat completion. `heavy=True` sends it to OpenRouter."""
+        kwargs = self._resolve(heavy)
+        if tools:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = "auto"
+        response = await litellm.acompletion(messages=messages, **kwargs)
+        return response
+
+
+router = ModelRouter()
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/app/core/memory.py
+#   ChromaDB wrapper for context retrieval (RAG).
+# ─────────────────────────────────────────────────────────────────────────
+import chromadb
+from app.config import settings
+
+
+class Memory:
+    """Vector store for long-term context. Backed by the chromadb container."""
+
+    def __init__(self, collection_name: str = "kiban_memory") -> None:
+        self.client = chromadb.HttpClient(
+            host=settings.chroma_host, port=settings.chroma_port
+        )
+        self.collection = self.client.get_or_create_collection(collection_name)
+
+    def add(self, doc_id: str, text: str, metadata: dict | None = None) -> None:
+        self.collection.add(
+            ids=[doc_id], documents=[text], metadatas=[metadata or {}]
+        )
+
+    def query(self, text: str, n_results: int = 4) -> list[str]:
+        res = self.collection.query(query_texts=[text], n_results=n_results)
+        return res.get("documents", [[]])[0]
+
+
+memory = Memory()
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/app/core/plugin_loader.py
+#   The heart of self-expansion: auto-discovers tools in the sandbox folder.
+# ─────────────────────────────────────────────────────────────────────────
+import importlib
+import inspect
+import pkgutil
+
+from app.tools.base import BaseTool
+
+
+class ToolRegistry:
+    """Discovers every BaseTool subclass under app.tools and registers it.
+
+    Drop a new tool file into app/tools/ (or app/tools/builtin/) and call
+    `reload()` — no core edits required. This is the self-expanding loop.
+    """
+
+    def __init__(self) -> None:
+        self._tools: dict[str, BaseTool] = {}
+        self.reload()
+
+    def reload(self) -> None:
+        self._tools.clear()
+        import app.tools as tools_pkg
+
+        for _, modname, _ in pkgutil.walk_packages(
+            tools_pkg.__path__, prefix="app.tools."
+        ):
+            if modname.endswith(".base"):
+                continue
+            module = importlib.import_module(modname)
+            importlib.reload(module)
+            for _, obj in inspect.getmembers(module, inspect.isclass):
+                if issubclass(obj, BaseTool) and obj is not BaseTool:
+                    instance = obj()
+                    self._tools[instance.name] = instance
+
+    def schemas(self) -> list[dict]:
+        """OpenAI-style tool schemas to hand to the model."""
+        return [t.schema() for t in self._tools.values()]
+
+    def get(self, name: str) -> BaseTool | None:
+        return self._tools.get(name)
+
+    def names(self) -> list[str]:
+        return list(self._tools.keys())
+
+
+registry = ToolRegistry()
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/app/tools/__init__.py    (empty file)
+# ─────────────────────────────────────────────────────────────────────────
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/app/tools/base.py
+#   The contract every tool (including AI-written ones) must satisfy.
+# ─────────────────────────────────────────────────────────────────────────
+from abc import ABC, abstractmethod
+
+
+class BaseTool(ABC):
+    """Every tool subclasses this. The registry auto-discovers subclasses."""
+
+    name: str = "unnamed_tool"
+    description: str = ""
+    parameters: dict = {"type": "object", "properties": {}}
+
+    @abstractmethod
+    def run(self, **kwargs) -> str:
+        """Execute the tool and return a string result."""
+        ...
+
+    def schema(self) -> dict:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            },
+        }
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/app/tools/builtin/__init__.py   (empty file)
+# ─────────────────────────────────────────────────────────────────────────
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/app/tools/builtin/file_ops.py
+#   Example built-in tool. Sandboxed to the /code/plugins directory.
+# ─────────────────────────────────────────────────────────────────────────
+import os
+from pathlib import Path
+
+from app.tools.base import BaseTool
+
+# Hard sandbox root — the AI can only touch files under here.
+SANDBOX_ROOT = Path("/code/plugins").resolve()
+
+
+def _safe_path(rel: str) -> Path:
+    target = (SANDBOX_ROOT / rel).resolve()
+    if not str(target).startswith(str(SANDBOX_ROOT)):
+        raise ValueError("Path escapes sandbox")
+    return target
+
+
+class WriteFileTool(BaseTool):
+    name = "write_file"
+    description = "Write text content to a file inside the plugins sandbox."
+    parameters = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "Relative path under plugins/"},
+            "content": {"type": "string", "description": "File contents"},
+        },
+        "required": ["path", "content"],
+    }
+
+    def run(self, path: str, content: str) -> str:
+        target = _safe_path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return f"Wrote {len(content)} bytes to plugins/{path}"
+
+
+class ReadFileTool(BaseTool):
+    name = "read_file"
+    description = "Read a file from inside the plugins sandbox."
+    parameters = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "Relative path under plugins/"},
+        },
+        "required": ["path"],
+    }
+
+    def run(self, path: str) -> str:
+        target = _safe_path(path)
+        if not target.exists():
+            return f"File not found: plugins/{path}"
+        return target.read_text(encoding="utf-8")
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/app/api/__init__.py     (empty file)
+# ─────────────────────────────────────────────────────────────────────────
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/app/api/tools.py
+# ─────────────────────────────────────────────────────────────────────────
+from fastapi import APIRouter
+from app.core.plugin_loader import registry
+
+router = APIRouter(prefix="/api/tools", tags=["tools"])
+
+
+@router.get("")
+def list_tools():
+    return {"tools": registry.names(), "schemas": registry.schemas()}
+
+
+@router.post("/reload")
+def reload_tools():
+    """Call after the AI writes a new tool to hot-register it."""
+    registry.reload()
+    return {"status": "reloaded", "tools": registry.names()}
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/app/api/chat.py
+# ─────────────────────────────────────────────────────────────────────────
+import json
+
+from fastapi import APIRouter
+from pydantic import BaseModel
+
+from app.core.router import router as model_router
+from app.core.plugin_loader import registry
+from app.core.memory import memory
+
+router = APIRouter(prefix="/api/chat", tags=["chat"])
+
+
+class ChatRequest(BaseModel):
+    messages: list[dict]
+    heavy: bool = False
+    use_tools: bool = True
+
+
+@router.post("")
+async def chat(req: ChatRequest):
+    # 1. Retrieve relevant context from memory using the last user message.
+    last_user = next(
+        (m["content"] for m in reversed(req.messages) if m["role"] == "user"), ""
+    )
+    context = memory.query(last_user) if last_user else []
+    messages = list(req.messages)
+    if context:
+        messages.insert(
+            0,
+            {
+                "role": "system",
+                "content": "Relevant context:\n" + "\n".join(context),
+            },
+        )
+
+    # 2. First model call (with tools if enabled).
+    tools = registry.schemas() if req.use_tools else None
+    response = await model_router.complete(messages, heavy=req.heavy, tools=tools)
+    msg = response.choices[0].message
+
+    # 3. If the model requested a tool, execute it and call again.
+    if getattr(msg, "tool_calls", None):
+        messages.append(msg.model_dump())
+        for call in msg.tool_calls:
+            tool = registry.get(call.function.name)
+            args = json.loads(call.function.arguments or "{}")
+            result = tool.run(**args) if tool else f"Unknown tool {call.function.name}"
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": str(result),
+                }
+            )
+        response = await model_router.complete(messages, heavy=req.heavy)
+        msg = response.choices[0].message
+
+    return {"reply": msg.content}
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/app/main.py
+# ─────────────────────────────────────────────────────────────────────────
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api import chat, tools
+
+app = FastAPI(title="Kiban", version="0.1.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(chat.router)
+app.include_router(tools.router)
+
+
+@app.get("/")
+def health():
+    return {"status": "ok", "service": "kiban-backend"}
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# FILE: kiban/backend/plugins/README.md
+# ─────────────────────────────────────────────────────────────────────────
+"""
+# Plugins Sandbox
+
+This folder is writable by the AI via the file_ops tool. Files the AI generates
+to expand its own capabilities live here. The core system never imports from
+here implicitly — promotion to a real tool happens by writing into app/tools/.
+"""

@@ -1,0 +1,84 @@
+# 基盤 Kiban — Foundation Scaffold
+
+A modular, self-expanding AI framework. This guide shows the full folder layout, then every file you need to get a working backend + frontend running under Docker Desktop on Windows.
+
+## Project Structure
+
+```
+kiban/
+├── docker-compose.yml          # Orchestrates backend, frontend, chromadb
+├── .env.example                # Copy to .env and fill in keys
+├── .gitignore
+│
+├── backend/
+│   ├── Dockerfile
+│   ├── requirements.txt
+│   ├── app/
+│   │   ├── __init__.py
+│   │   ├── main.py             # FastAPI entrypoint
+│   │   ├── config.py           # Settings (pydantic-settings)
+│   │   │
+│   │   ├── core/               # CORE SYSTEM — AI must NOT edit this
+│   │   │   ├── __init__.py
+│   │   │   ├── router.py       # LiteLLM routing (local <-> OpenRouter)
+│   │   │   ├── memory.py       # ChromaDB vector store wrapper
+│   │   │   └── plugin_loader.py# Dynamically discovers & loads plugins
+│   │   │
+│   │   ├── api/
+│   │   │   ├── __init__.py
+│   │   │   ├── chat.py         # /api/chat endpoints
+│   │   │   └── tools.py        # /api/tools registry endpoints
+│   │   │
+│   │   └── tools/              # SANDBOX — AI writes new tools here
+│   │       ├── __init__.py
+│   │       ├── base.py         # Tool contract (ABC)
+│   │       └── builtin/
+│   │           ├── __init__.py
+│   │           └── file_ops.py # Example tool: read/write sandboxed files
+│   │
+│   └── plugins/                # SANDBOX — AI writes self-expanding modules here
+│       └── README.md
+│
+└── frontend/
+    ├── Dockerfile
+    ├── package.json
+    ├── vite.config.js
+    ├── tailwind.config.js
+    ├── postcss.config.js
+    ├── index.html
+    └── src/
+        ├── main.jsx
+        ├── App.jsx
+        ├── index.css
+        ├── api/
+        │   └── client.js       # Axios wrapper to talk to backend
+        └── components/         # SANDBOX — AI writes new UI components here
+            ├── ChatWindow.jsx
+            └── MessageBubble.jsx
+```
+
+## Design principles baked in
+
+1. **Core vs. Sandbox split.** `core/` holds load-bearing logic the AI must never touch. `tools/` and `plugins/` (backend) and `components/` (frontend) are sandbox folders the AI writes into.
+2. **Plugin loader = the self-expanding loop.** New tools dropped into `tools/` are auto-discovered at runtime via a registry, no core edits needed.
+3. **Routing layer is swappable.** `router.py` wraps LiteLLM so local models and OpenRouter share one interface.
+4. **Everything containerized.** `docker compose up` brings the whole stack online on Windows.
+
+---
+
+## Setup (Windows + Docker Desktop)
+
+```powershell
+# 1. Clone/create the folder, then:
+cp .env.example .env          # fill in OPENROUTER_API_KEY etc.
+
+# 2. Build & run everything
+docker compose up --build
+
+# 3. Open the UI
+#    Frontend:  http://localhost:5173
+#    Backend:   http://localhost:8000/docs  (FastAPI Swagger)
+#    ChromaDB:  http://localhost:8001
+```
+
+Hot-reload is enabled for both backend (uvicorn --reload) and frontend (Vite), and source folders are bind-mounted — so when the AI writes a new file into a sandbox folder, it appears live without a rebuild.

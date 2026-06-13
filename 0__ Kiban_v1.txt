@@ -1,0 +1,316 @@
+Kiban — Frontend (React + Vite + Tailwind) & Docker Compose
+jsx
+// ============================================================================
+// Kiban Frontend + Docker orchestration. Each block labeled with its path.
+// ============================================================================
+
+
+// ─────────────────────────────────────────────────────────────────────────
+// FILE: kiban/docker-compose.yml      (project root — ties everything together)
+// ─────────────────────────────────────────────────────────────────────────
+/*
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - ./backend:/code          # bind-mount -> hot reload + AI-written files appear live
+    depends_on:
+      - chromadb
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # reach local Ollama on the Windows host
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules        # keep container's node_modules
+    command: npm run dev -- --host
+    depends_on:
+      - backend
+
+  chromadb:
+    image: chromadb/chroma:0.5.5
+    ports:
+      - "8001:8000"
+    volumes:
+      - chroma_data:/chroma/chroma
+
+volumes:
+  chroma_data:
+*/
+
+
+// ─────────────────────────────────────────────────────────────────────────
+// FILE: kiban/frontend/Dockerfile
+// ─────────────────────────────────────────────────────────────────────────
+/*
+FROM node:20-slim
+WORKDIR /app
+COPY package*.json ./
+RUN npm install
+COPY . .
+EXPOSE 5173
+CMD ["npm", "run", "dev", "--", "--host"]
+*/
+
+
+// ─────────────────────────────────────────────────────────────────────────
+// FILE: kiban/frontend/package.json
+// ─────────────────────────────────────────────────────────────────────────
+/*
+{
+  "name": "kiban-frontend",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "axios": "^1.7.7",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.1",
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.4.47",
+    "tailwindcss": "^3.4.13",
+    "vite": "^5.4.8"
+  }
+}
+*/
+
+
+// ─────────────────────────────────────────────────────────────────────────
+// FILE: kiban/frontend/vite.config.js
+// ─────────────────────────────────────────────────────────────────────────
+/*
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    host: true,
+    port: 5173,
+    watch: { usePolling: true },   // reliable file-watching inside Docker on Windows
+  },
+})
+*/
+
+
+// ─────────────────────────────────────────────────────────────────────────
+// FILE: kiban/frontend/tailwind.config.js
+// ─────────────────────────────────────────────────────────────────────────
+/*
+export default {
+  content: ['./index.html', './src/**/*.{js,jsx}'],
+  theme: { extend: {} },
+  plugins: [],
+}
+*/
+
+
+// ─────────────────────────────────────────────────────────────────────────
+// FILE: kiban/frontend/postcss.config.js
+// ─────────────────────────────────────────────────────────────────────────
+/*
+export default {
+  plugins: { tailwindcss: {}, autoprefixer: {} },
+}
+*/
+
+
+// ─────────────────────────────────────────────────────────────────────────
+// FILE: kiban/frontend/index.html
+// ─────────────────────────────────────────────────────────────────────────
+/*
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    基盤 Kiban
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+*/
+
+
+// ─────────────────────────────────────────────────────────────────────────
+// FILE: kiban/frontend/src/index.css
+// ─────────────────────────────────────────────────────────────────────────
+/*
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+*/
+
+
+// ─────────────────────────────────────────────────────────────────────────
+// FILE: kiban/frontend/src/main.jsx
+// ─────────────────────────────────────────────────────────────────────────
+import React from 'react'
+import ReactDOM from 'react-dom/client'
+import App from './App.jsx'
+import './index.css'
+
+ReactDOM.createRoot(document.getElementById('root')).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>,
+)
+
+
+// ─────────────────────────────────────────────────────────────────────────
+// FILE: kiban/frontend/src/api/client.js
+//   Single axios instance. Change baseURL here if backend host changes.
+// ─────────────────────────────────────────────────────────────────────────
+import axios from 'axios'
+
+const api = axios.create({ baseURL: 'http://localhost:8000' })
+
+export async function sendChat(messages, { heavy = false } = {}) {
+  const { data } = await api.post('/api/chat', { messages, heavy })
+  return data.reply
+}
+
+export async function listTools() {
+  const { data } = await api.get('/api/tools')
+  return data.tools
+}
+
+export default api
+
+
+// ─────────────────────────────────────────────────────────────────────────
+// FILE: kiban/frontend/src/components/MessageBubble.jsx
+//   SANDBOX folder — the AI can add/replace components here.
+// ─────────────────────────────────────────────────────────────────────────
+export default function MessageBubble({ role, content }) {
+  const isUser = role === 'user'
+  return (
+    <div className={`flex ${isUser ? 'justify-end' : 'justify-start'} mb-3`}>
+      <div
+        className={`max-w-[75%] rounded-2xl px-4 py-2 text-sm whitespace-pre-wrap ${
+          isUser
+            ? 'bg-indigo-600 text-white rounded-br-sm'
+            : 'bg-slate-800 text-slate-100 rounded-bl-sm'
+        }`}
+      >
+        {content}
+      </div>
+    </div>
+  )
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────
+// FILE: kiban/frontend/src/components/ChatWindow.jsx
+// ─────────────────────────────────────────────────────────────────────────
+import { useState, useRef, useEffect } from 'react'
+import { sendChat } from '../api/client'
+import MessageBubble from './MessageBubble'
+
+export default function ChatWindow() {
+  const [messages, setMessages] = useState([])
+  const [input, setInput] = useState('')
+  const [heavy, setHeavy] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const endRef = useRef(null)
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [messages])
+
+  async function handleSend() {
+    const text = input.trim()
+    if (!text || loading) return
+    const next = [...messages, { role: 'user', content: text }]
+    setMessages(next)
+    setInput('')
+    setLoading(true)
+    try {
+      const reply = await sendChat(next, { heavy })
+      setMessages([...next, { role: 'assistant', content: reply }])
+    } catch (e) {
+      setMessages([
+        ...next,
+        { role: 'assistant', content: `⚠️ Error: ${e.message}` },
+      ])
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <div className="flex flex-col h-full max-w-3xl mx-auto w-full">
+      <div className="flex-1 overflow-y-auto p-4">
+        {messages.map((m, i) => (
+          <MessageBubble key={i} role={m.role} content={m.content} />
+        ))}
+        {loading && (
+          <div className="text-slate-500 text-sm italic">Kiban is thinking…</div>
+        )}
+        <div ref={endRef} />
+      </div>
+
+      <div className="border-t border-slate-800 p-3 flex items-center gap-2">
+        <label className="flex items-center gap-1 text-xs text-slate-400 select-none">
+          <input
+            type="checkbox"
+            checked={heavy}
+            onChange={(e) => setHeavy(e.target.checked)}
+          />
+          Heavy
+        </label>
+        <input
+          className="flex-1 bg-slate-800 text-slate-100 rounded-lg px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-indigo-500"
+          value={input}
+          placeholder="Ask Kiban to build something…"
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => e.key === 'Enter' && handleSend()}
+        />
+        <button
+          onClick={handleSend}
+          disabled={loading}
+          className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg px-4 py-2 text-sm"
+        >
+          Send
+        </button>
+      </div>
+    </div>
+  )
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────
+// FILE: kiban/frontend/src/App.jsx
+// ─────────────────────────────────────────────────────────────────────────
+import ChatWindow from './components/ChatWindow'
+
+export default function App() {
+  return (
+    <div className="h-screen bg-slate-900 text-slate-100 flex flex-col">
+      <header className="border-b border-slate-800 px-4 py-3 flex items-center gap-2">
+        <span className="text-xl font-semibold">基盤</span>
+        <span className="text-slate-400 text-sm">Kiban — self-expanding AI</span>
+      </header>
+      <main className="flex-1 overflow-hidden">
+        <ChatWindow />
+      </main>
+    </div>
+  )
+}
